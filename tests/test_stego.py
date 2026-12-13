@@ -1,0 +1,213 @@
+"""隐写术工具核心功能自测
+
+不依赖 GUI，也不需要外部文件：需要素材的地方都当场生成。
+用法：python tests\\test_stego.py
+"""
+
+import math
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import wave
+
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJ)
+
+# CI 的 Windows 控制台默认是 cp1252，直接 print 中文会 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+import StegoTool as S
+from PIL import Image
+
+failures = []
+
+
+def check(name, cond, extra=""):
+    print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else "  -> " + str(extra)))
+    if not cond:
+        failures.append(name)
+
+
+def make_gradient(size=240):
+    """造一张 LSB 本身就比较杂的图，避免全 0 像素带来的假象"""
+    img = Image.new("RGB", (size, size))
+    px = img.load()
+    for y in range(size):
+        for x in range(size):
+            px[x, y] = ((x * 7 + y * 3) & 0xFF, (x * 5 + y * 11) & 0xFF, (x * 13 + y) & 0xFF)
+    return img
+
+
+def make_wav(path, seconds=1.0, rate=44100, channels=1, width=2):
+    n = int(seconds * rate)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        frames = bytearray()
+        for i in range(n):
+            v = int(12000 * math.sin(2 * math.pi * 440 * i / rate))
+            frames += struct.pack("<h", v) * channels if width == 2 else bytes([(v >> 8) & 0xFF])
+        w.writeframes(bytes(frames))
+
+
+tmp = tempfile.mkdtemp(prefix="stego_test_")
+try:
+    print("== 1. 工具函数 ==")
+    check("human_size(B)", S.human_size(1024) == "1.00 KB", S.human_size(1024))
+    check("human_size 取 basename", S.safe_name("../../etc/passwd") == "passwd", S.safe_name("../../etc/passwd"))
+    check("safe_name 处理反斜杠", S.safe_name("C:\\x\\y.txt") == "y.txt", S.safe_name("C:\\x\\y.txt"))
+    p = os.path.join(tmp, "x.png")
+    open(p, "wb").close()
+    check("unique_path 不覆盖", S.unique_path(p).endswith("x_1.png"), S.unique_path(p))
+
+    print("== 2. 图片 LSB（1/2/3 位每通道）==")
+    cover = make_gradient()
+    secret = b"hello stego \x00\x01\xff" * 20
+    payload = S.build_lsb_payload(secret, "secret.txt")
+    check("容量公式", S.capacity_bytes(cover, 1) == 240 * 240 * 3 // 8, S.capacity_bytes(cover, 1))
+    check("容量随密度线性增长", S.capacity_bytes(cover, 3) == S.capacity_bytes(cover, 1) * 3)
+
+    for depth in (1, 2, 3):
+        st = S.embed_lsb(cover, payload, depth)
+        info = S.extract_lsb(st)
+        check("LSB %d 位往返一致" % depth,
+              info is not None and info["data"] == secret and info["name"] == "secret.txt",
+              info and (info["name"], len(info.get("data") or b"")))
+        check("LSB %d 位自描述深度" % depth, info and info.get("depth") == depth, info and info.get("depth"))
+
+    st = S.embed_lsb(cover, payload, 1)
+    hdr = S.extract_lsb(st, header_only=True)
+    check("只读头不返回数据", hdr is not None and "data" not in hdr, hdr)
+
+    stego_png = os.path.join(tmp, "stego.png")
+    st.save(stego_png, format="PNG")
+    peek = S.peek_lsb(stego_png)
+    check("peek_lsb 读原名", peek and peek.get("name") == "secret.txt", peek)
+
+    clean_png = os.path.join(tmp, "clean.png")
+    cover.save(clean_png, format="PNG")
+    check("干净图片读不出东西", S.peek_lsb(clean_png) is None)
+
+    print("== 3. AES 加密 ==")
+    secret2 = b"\x00\x01binary-data\xff" * 50
+    blob = S.aes_pack("correct horse", secret2)
+    check("AES 往返一致", S.aes_unpack("correct horse", blob) == secret2)
+    try:
+        S.aes_unpack("wrong", blob)
+        check("错误密码应失败", False)
+    except Exception:
+        check("错误密码应失败", True)
+    check("密文带 STG3 头", blob[:4] == b"STG3")
+    check("开销预估合理", S.aes_overhead(len(secret2)) >= len(blob) - len(secret2))
+
+    print("== 4. 噪点图 ==")
+    noise_img = S.noise_pack(b"noise payload" * 30, "pic.jpg")
+    ninfo = S.noise_unpack(noise_img)
+    check("噪点图往返一致", ninfo["data"] == b"noise payload" * 30, len(ninfo["data"]))
+    check("噪点图带原名", ninfo["name"] == "pic.jpg", ninfo["name"])
+    noise_png = os.path.join(tmp, "noise.png")
+    noise_img.save(noise_png, format="PNG")
+    check("peek_noise 可用", (S.peek_noise(noise_png) or {}).get("name") == "pic.jpg")
+
+    print("== 5. WAV 音频（采样位）==")
+    wav = os.path.join(tmp, "cover.wav")
+    make_wav(wav)
+    params = S.wav_params(wav)
+    cap = S.audio_capacity_bytes(params)
+    check("WAV 容量 ≈ 采样数/8", cap == (params["nframes"] * params["channels"]) // 8, cap)
+
+    apayload = S.build_lsb_payload(b"audio secret " * 100, "note.txt")
+    out_wav = os.path.join(tmp, "hidden.wav")
+    S.audio_hide(wav, out_wav, apayload)
+    ainfo = S.audio_extract(out_wav)
+    check("WAV 往返一致", ainfo and ainfo["data"] == b"audio secret " * 100, ainfo and len(ainfo["data"]))
+    check("WAV 文件大小不变", os.path.getsize(wav) == os.path.getsize(out_wav),
+          (os.path.getsize(wav), os.path.getsize(out_wav)))
+    check("WAV 仍是合法音频", S.wav_params(out_wav)["framerate"] == 44100)
+
+    wav8 = os.path.join(tmp, "cover8.wav")
+    make_wav(wav8, width=1)
+    try:
+        S.audio_hide(wav8, os.path.join(tmp, "x.wav"), apayload)
+        check("8 位 WAV 应被拒绝", False)
+    except ValueError:
+        check("8 位 WAV 应被拒绝", True)
+
+    print("== 6. MP3（ID3 私有帧）==")
+    fake_mp3 = os.path.join(tmp, "plain.mp3")
+    audio = b"\xff\xfb\x90\x00" + bytes(range(256)) * 80
+    open(fake_mp3, "wb").write(audio)
+    mout = os.path.join(tmp, "hidden.mp3")
+    S.mp3_embed(fake_mp3, mout, apayload)
+    raw = open(mout, "rb").read()
+    check("已生成 ID3 头", raw[:3] == b"ID3", raw[:4])
+    check("原音频数据跟在新标签后", raw.endswith(audio))
+    minfo = S.mp3_extract(mout)
+    check("MP3 往返一致", minfo and minfo["data"] == b"audio secret " * 100, minfo and len(minfo["data"]))
+    check("MP3 记录原名", minfo and minfo["name"] == "note.txt", minfo and minfo["name"])
+
+    mout2 = os.path.join(tmp, "hidden2.mp3")
+    S.mp3_embed(mout, mout2, S.build_lsb_payload(b"second write", "n2.txt"))
+    check("重复写入会变小（旧帧被替换，不是累加）", os.path.getsize(mout2) < os.path.getsize(mout),
+          (os.path.getsize(mout), os.path.getsize(mout2)))
+    m2 = S.mp3_extract(mout2)
+    check("第二次写入覆盖了第一次", m2 and m2["data"] == b"second write", m2 and len(m2["data"]))
+
+    try:
+        S.mp3_extract(fake_mp3)
+        check("没有 ID3 应报错", False)
+    except ValueError:
+        check("没有 ID3 应报错", True)
+
+    print("== 7. 视频（尾部追加）==")
+    fake_mp4 = os.path.join(tmp, "clip.mp4")
+    body = b"\x00\x00\x00\x18ftypisom" + bytes(range(256)) * 300
+    open(fake_mp4, "wb").write(body)
+    vout = os.path.join(tmp, "clip_secret.mp4")
+    vpayload = b"video payload" * 200
+    added = S.video_append(fake_mp4, vout, vpayload, "clip.txt")
+    new_raw = open(vout, "rb").read()
+    check("视频前缀逐字节一致", new_raw[:len(body)] == body)
+    check("文件大小 = 原大小 + 追加量", os.path.getsize(vout) == len(body) + added,
+          (os.path.getsize(vout), len(body) + added))
+    vinfo = S.video_extract(vout)
+    check("视频往返一致", vinfo and vinfo["data"] == vpayload, vinfo and len(vinfo["data"]))
+    check("视频记录原名", vinfo and vinfo["name"] == "clip.txt")
+    check("probe_trailer 认得出", (S.probe_trailer(vout) or {}).get("name") == "clip.txt")
+    check("普通视频没有 STGE", S.probe_trailer(fake_mp4) is None)
+
+    tampered = os.path.join(tmp, "tampered.mp4")
+    data = bytearray(new_raw)
+    data[-17] ^= 0xFF                      # 改尾巴前面一个字节
+    open(tampered, "wb").write(bytes(data))
+    try:
+        S.video_extract(tampered)
+        check("改过尾部应校验失败", False)
+    except ValueError:
+        check("改过尾部应校验失败", True)
+
+    print("== 8. 零宽文本 ==")
+    text = "密码是 hunter2 ，记得阅后即焚"
+    enc = S.zw_encode(text)
+    check("零宽编码长度变长", len(enc) > len(text))
+    check("零宽往返一致", S.zw_decode(enc) == text.encode("utf-8"), repr(S.zw_decode(enc))[:60])
+    check("普通文本解码为空", S.zw_decode("hello world") is None)
+
+    print("== 9. 音频自动路由 ==")
+    check("WAV 走采样位", S.audio_extract_auto(out_wav)["data"] == b"audio secret " * 100)
+    check("MP3 走 ID3", S.audio_extract_auto(mout)["data"] == b"audio secret " * 100)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print()
+if failures:
+    print("FAILED %d: %s" % (len(failures), failures))
+    sys.exit(1)
+print("ALL PASSED")

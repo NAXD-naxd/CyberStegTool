@@ -1,0 +1,28 @@
+# 构建产物
+build/
+dist/
+*.pkg
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 运行 / 测试产生的文件
+*_secret.png
+*_aes_secret.png
+*_polyglot.*
+*_extracted*
+demo_*
+*.tmp
+output/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
