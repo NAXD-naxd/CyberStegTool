@@ -203,6 +203,47 @@ try:
     print("== 9. 音频自动路由 ==")
     check("WAV 走采样位", S.audio_extract_auto(out_wav)["data"] == b"audio secret " * 100)
     check("MP3 走 ID3", S.audio_extract_auto(mout)["data"] == b"audio secret " * 100)
+
+    print("== 10. 抗检测 LSB（匹配 + 矩阵编码 + 密钥置乱）==")
+    rsecret = b"robust payload " * 300
+    rpayload = S.build_robust_payload(rsecret, "robust.bin", 3)
+    slots = cover.size[0] * cover.size[1] * 3
+    check("抗检测容量公式", S.robust_capacity_bytes(cover, 3) == (slots // 7) * 3 // 8,
+          S.robust_capacity_bytes(cover, 3))
+
+    rimg = S.embed_robust(cover, rpayload, 3, "k3y")
+    rinfo = S.extract_robust(rimg, "k3y")
+    check("抗检测往返一致", rinfo is not None and rinfo["data"] == rsecret,
+          rinfo and len(rinfo.get("data") or b""))
+    check("抗检测记录原名", rinfo and rinfo["name"] == "robust.bin", rinfo and rinfo.get("name"))
+    check("抗检测记录 k", rinfo and rinfo.get("k") == 3, rinfo and rinfo.get("k"))
+    check("错误密钥解不出", S.extract_robust(rimg, "wrong") is None)
+    check("空密钥也解不出（因为写入时用了密钥）", S.extract_robust(rimg, "") is None)
+
+    plain_img = S.embed_lsb(cover, S.build_lsb_payload(rsecret, "x.bin"), 1)
+    check("普通 LSB 图不会被当成抗检测格式", S.extract_robust(plain_img, "") is None)
+    check("抗检测图不会被当成普通 LSB 格式", S.extract_lsb(rimg) is None)
+
+    # 改动量：普通 LSB 是 0.5 次/bit，抗检测应该明显更低
+    def _diff_count(a, b):
+        return sum(1 for x, y in zip(a.tobytes(), b.tobytes()) if x != y)
+
+    nbits = len(rpayload) * 8
+    r_changes = _diff_count(cover, rimg)
+    check("抗检测改动率 < 0.4 次/bit", r_changes / nbits < 0.4,
+          "%.2f 次/bit" % (r_changes / nbits))
+
+    p_changes = _diff_count(cover, plain_img)
+    check("比普通 LSB 改动更少", r_changes < p_changes, (r_changes, p_changes))
+
+    no_key_img = S.embed_robust(cover, rpayload, 3, "")
+    check("空密钥也能往返", (S.extract_robust(no_key_img, "") or {}).get("data") == rsecret)
+
+    for k in (2, 4):
+        img_k = S.embed_robust(cover, rpayload, k, "kk")
+        info_k = S.extract_robust(img_k, "kk")
+        check("k=%d 往返一致" % k, info_k is not None and info_k["data"] == rsecret)
+        check("k=%d 能自动识别" % k, info_k and info_k.get("k") == k, info_k and info_k.get("k"))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

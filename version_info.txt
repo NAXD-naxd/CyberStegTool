@@ -1,7 +1,7 @@
-VSVersionInfo(
+﻿VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(4, 1, 0, 0),
-    prodvers=(4, 1, 0, 0),
+    filevers=(4, 2, 0, 0),
+    prodvers=(4, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable('080404b0', [
         StringStruct('CompanyName', 'NAXD-naxd'),
         StringStruct('FileDescription', 'CyberStegTool - LSB/AES/零宽/ADS/噪点/音频/视频 隐写与检测'),
-        StringStruct('FileVersion', '4.1.0.0'),
+        StringStruct('FileVersion', '4.2.0.0'),
         StringStruct('InternalName', 'CyberStegTool'),
         StringStruct('LegalCopyright', 'MIT License (c) 2026 NAXD-naxd - 仅供授权测试使用'),
         StringStruct('OriginalFilename', 'CyberStegTool.exe'),
         StringStruct('ProductName', 'CyberStegTool (隐写术工具)'),
-        StringStruct('ProductVersion', '4.1.0.0')
+        StringStruct('ProductVersion', '4.2.0.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

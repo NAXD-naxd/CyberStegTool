@@ -1,4 +1,4 @@
-"""隐写术工具 v4.1
+"""隐写术工具 v4.2
 
 7 个功能页保留，这一版主要解决三件事：
 
@@ -26,6 +26,7 @@ import shutil
 import struct
 import wave
 import zlib
+import hashlib
 import threading
 import customtkinter as ctk
 from tkinter import filedialog
@@ -66,6 +67,13 @@ DEPTH_CHOICES = {
     "1 位/通道（最隐蔽，默认）": 1,
     "2 位/通道（容量 ×2，仔细看略有噪点）": 2,
     "3 位/通道（容量 ×3，肉眼可能看出颗粒）": 3,
+}
+
+# 抗检测模式的矩阵编码强度：k 越大越难测，但容量越小
+ROBUST_K_CHOICES = {
+    "k=2（容量 67%，改动 1/4）": 2,
+    "k=3（均衡，推荐）": 3,
+    "k=4（最隐蔽，容量 27%）": 4,
 }
 
 
@@ -255,6 +263,199 @@ def peek_lsb(path):
         with Image.open(path) as im:
             img = im.convert("RGB")
         return extract_lsb(img, header_only=True)
+    except Exception:
+        return None
+
+
+# ================= 抗检测 LSB（匹配 + 矩阵编码 + 密钥置乱） =================
+# 普通 LSB 是"把最低位改成 0/1"，统计特征很扎眼：
+#   · 0/1、2/3、4/5…… 这些值对会被拉平 → 卡方分析一抓一个准
+#   · 改动量 = 载荷位数的一半 → 样本对分析（SPA/RS）能估出来
+#   · 从第一个像素开始顺序写 → 看改动位置的分布就知道有没有东西
+#
+# 这里换成三件事叠加：
+#   1. LSB 匹配（±1）：需要改的时候把像素值 ±1，最低位自然翻转，
+#      值对不会被拉平，直方图基本保持原样
+#   2. 矩阵编码（Hamming (2^k-1, k)）：7 个像素装 3 bit，只有 7/8 的组需要改 1 个像素，
+#      平均每 bit 改动量从 0.5 降到 ~0.29，改动越少越难被估出来
+#   3. 密钥置乱：写入位置按 (a*i+b) mod N 打散，没有密钥连"写到哪"都不知道，
+#      顺序嵌入那套位置分析直接失效
+ROBUST_MAGIC = b"STG6"
+ROBUST_DEFAULT_K = 3          # 每组 2^3-1=7 个通道，装 3 bit
+
+
+def _key_seed(key_text):
+    """任意字符串密钥 → 32 字节种子（空密钥也有一份固定的，保证能解回来）"""
+    return hashlib.sha256(("stego-robust:" + str(key_text or "")).encode("utf-8")).digest()
+
+
+def _perm_params(n_slots, seed):
+    """由种子算出一个"步长 + 起点"，保证 (a*i+b) mod N 遍历所有位置且不重复"""
+    if n_slots <= 1:
+        return 1, 0
+    a = int.from_bytes(seed[:8], "little") | 1      # 保证是奇数
+    while math.gcd(a, n_slots) != 1:                 # 和 N 互质才能遍历
+        a += 2
+        if a >= n_slots:
+            a = 1
+    b = int.from_bytes(seed[8:16], "little") % n_slots
+    return a % n_slots or 1, b
+
+
+def robust_group_size(k):
+    return (1 << int(k)) - 1
+
+
+def robust_capacity_bits(img, k=ROBUST_DEFAULT_K):
+    n = robust_group_size(k)
+    return (img.size[0] * img.size[1] * 3 // n) * int(k)
+
+
+def robust_capacity_bytes(img, k=ROBUST_DEFAULT_K):
+    return robust_capacity_bits(img, k) // 8
+
+
+def build_robust_payload(data, name="", k=ROBUST_DEFAULT_K):
+    """STG6 + flags + k + namelen + name + length + data"""
+    name_b = safe_name(name).encode("utf-8")[:MAX_NAME_BYTES]
+    return (ROBUST_MAGIC + bytes([0, int(k), len(name_b)]) + name_b
+            + len(data).to_bytes(8, "little") + data)
+
+
+def parse_robust_header(blob):
+    """认不出返回 None；只解头，不碰数据"""
+    if len(blob) < 7 or blob[:4] != ROBUST_MAGIC:
+        return None
+    flags, k, nlen = blob[4], blob[5], blob[6]
+    if not (1 <= k <= 8) or len(blob) < 15 + nlen:
+        return None
+    name = blob[7:7 + nlen].decode("utf-8", "replace")
+    length = int.from_bytes(blob[7 + nlen:15 + nlen], "little")
+    return {"flags": flags, "k": k, "name": safe_name(name),
+            "length": length, "hsize": 15 + nlen}
+
+
+def _lsb_match_value(v, want, plus):
+    """把最低位改成 want，但用 ±1 实现，不做位替换"""
+    if (v & 1) == want:
+        return v
+    if v <= 0:
+        return 1
+    if v >= 255:
+        return 254
+    return v + 1 if plus else v - 1
+
+
+def embed_robust(img, payload, k=ROBUST_DEFAULT_K, key=""):
+    """抗检测写入：矩阵编码 + LSB 匹配 + 密钥置乱"""
+    k = max(1, min(8, int(k)))
+    n = robust_group_size(k)
+    raw = bytearray(img.tobytes())
+    total_slots = len(raw)
+    bits_need = len(payload) * 8
+    groups = (bits_need + k - 1) // k
+    if groups * n > total_slots:
+        raise ValueError("图片容量不足（抗检测模式）：需要 %s，这张图最多装 %s"
+                         % (human_size(len(payload)),
+                            human_size(robust_capacity_bytes(img, k))))
+    seed = _key_seed(key)
+    a, b = _perm_params(total_slots, seed)
+    rng = int.from_bytes(seed[16:24], "little") | 1
+
+    def rnd_plus():
+        nonlocal rng
+        rng = (rng * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+        return (rng >> 33) & 1
+
+    p = b % total_slots
+    bi = 0
+    for _g in range(groups):
+        slots = []
+        syndrome = 0
+        for j in range(1, n + 1):
+            slots.append(p)
+            if raw[p] & 1:
+                syndrome ^= j
+            p += a
+            if p >= total_slots:
+                p -= total_slots
+        msg = 0
+        for _ in range(k):
+            bit = 0
+            if bi < bits_need:                      # 最后一组不够就补 0
+                bit = (payload[bi >> 3] >> (7 - (bi & 7))) & 1
+            msg = (msg << 1) | bit
+            bi += 1
+        diff = syndrome ^ msg
+        if diff:
+            slot = slots[diff - 1]
+            raw[slot] = _lsb_match_value(raw[slot], 1 - (raw[slot] & 1), rnd_plus())
+    return Image.frombytes("RGB", img.size, bytes(raw))
+
+
+def _robust_bits(img, k, key, nbits):
+    """按同样的顺序把每组 7 个通道的 syndrome 算出来，就是 k 位消息"""
+    n = robust_group_size(k)
+    raw = img.tobytes()
+    total_slots = len(raw)
+    groups = (nbits + k - 1) // k
+    if groups * n > total_slots:
+        raise ValueError("容量不足")
+    a, b = _perm_params(total_slots, _key_seed(key))
+    out = bytearray()
+    acc = 0
+    cnt = 0
+    p = b % total_slots
+    for _g in range(groups):
+        syndrome = 0
+        for j in range(1, n + 1):
+            if raw[p] & 1:
+                syndrome ^= j
+            p += a
+            if p >= total_slots:
+                p -= total_slots
+        for shift in range(k - 1, -1, -1):
+            acc = (acc << 1) | ((syndrome >> shift) & 1)
+            cnt += 1
+            if cnt == 8:
+                out.append(acc)
+                acc = 0
+                cnt = 0
+    return bytes(out)
+
+
+def extract_robust(img, key="", header_only=False):
+    """抗检测提取；k 写在头里，但读头得先知道 k，所以 2/3/4 都试一遍"""
+    probe_bits = (15 + MAX_NAME_BYTES) * 8
+    for k in (ROBUST_DEFAULT_K, 2, 4):
+        try:
+            head = _robust_bits(img, k, key, probe_bits)
+        except ValueError:
+            continue
+        hdr = parse_robust_header(head)
+        if hdr is None:
+            continue
+        info = {"version": "v4", "name": hdr["name"], "k": k,
+                "encrypted": bool(hdr["flags"] & FLAG_ENCRYPTED),
+                "length": hdr["length"]}
+        if header_only:
+            return info
+        need_bits = (hdr["hsize"] + hdr["length"]) * 8
+        blob = _robust_bits(img, k, key, need_bits)
+        body = blob[hdr["hsize"]:hdr["hsize"] + hdr["length"]]
+        if len(body) < hdr["length"]:
+            raise ValueError("数据不完整：头部说有 %s，图里只读到 %s"
+                             % (human_size(hdr["length"]), human_size(len(body))))
+        info["data"] = body
+        return info
+    return None
+
+
+def peek_robust(path, key=""):
+    try:
+        with Image.open(path) as im:
+            img = im.convert("RGB")
+        return extract_robust(img, key=key, header_only=True)
     except Exception:
         return None
 
@@ -842,7 +1043,7 @@ class CompareWindow(ctk.CTkToplevel):
 class StegoApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("隐写术工具 v4.1")
+        self.title("隐写术工具 v4.2")
         self.geometry("860x760")
         self.resizable(False, False)
 
@@ -879,8 +1080,10 @@ class StegoApp(ctk.CTk):
 
         self.after(80, self._drain)
         self.log("系统就绪。欢迎使用隐写术工具，请选择上方标签页进行操作...\n")
-        self.log("v4.1：音频支持 WAV 采样位 + MP3 的 ID3 私有帧；探测器会查文件尾 STGE 标记。"
-                 "图片 LSB 支持 1/2/3 位每通道，原名会存进容器头。\n")
+        self.log("v4.2：图片 LSB 新增「抗检测模式」——LSB 匹配 + 矩阵编码 + 密钥置乱，"
+                 "改动量降到约 0.29 次/bit，值对不被拉平、位置也被打散。\n")
+        self.log("      其余：音频 WAV 采样位 / MP3 ID3 私有帧、视频尾部 STGE、"
+                 "图片 LSB 1/2/3 位每通道（老格式全部兼容）。\n")
         self._refresh_capacity()
 
     # ---------- 日志 ----------
@@ -1014,12 +1217,20 @@ class StegoApp(ctk.CTk):
             try:
                 with Image.open(cover) as im:
                     w, h = im.size
+                    rgb = im.convert("RGB")
             except Exception as e:
                 label.configure(text="读不出这张图：%s" % e)
                 continue
-            depth = self._depth_of(depth_var) if depth_var is not None else 1
-            cap = (w * h * 3 * depth) // 8
-            txt = "📦 %d×%d，%d 位/通道 → 最多能藏 %s" % (w, h, depth, human_size(cap))
+            robust_on = (not encrypted and getattr(self, "robust_lsb", None) is not None
+                         and self.robust_lsb.get())
+            if robust_on:
+                k = ROBUST_K_CHOICES.get(self.robust_k.get(), ROBUST_DEFAULT_K)
+                cap = robust_capacity_bytes(rgb, k)
+                txt = "🛡️ %d×%d，抗检测 k=%d（矩阵编码）→ 最多能藏 %s" % (w, h, k, human_size(cap))
+            else:
+                depth = self._depth_of(depth_var) if depth_var is not None else 1
+                cap = (w * h * 3 * depth) // 8
+                txt = "📦 %d×%d，%d 位/通道 → 最多能藏 %s" % (w, h, depth, human_size(cap))
             secret = secret_entry.get().strip() if secret_entry is not None else ""
             if secret and os.path.isfile(secret):
                 need = os.path.getsize(secret)
@@ -1056,9 +1267,24 @@ class StegoApp(ctk.CTk):
         f3.pack(fill="x", padx=20, pady=(6, 0))
         ctk.CTkLabel(f3, text="写入密度:").pack(side="left")
         self.depth_lsb = ctk.StringVar(value=list(DEPTH_CHOICES)[0])
-        ctk.CTkOptionMenu(f3, values=list(DEPTH_CHOICES), variable=self.depth_lsb,
-                          width=300, command=lambda _v: self._refresh_capacity()
-                          ).pack(side="left", padx=(6, 0))
+        self.depth_menu = ctk.CTkOptionMenu(f3, values=list(DEPTH_CHOICES), variable=self.depth_lsb,
+                                            width=300, command=lambda _v: self._refresh_capacity())
+        self.depth_menu.pack(side="left", padx=(6, 0))
+
+        f3b = ctk.CTkFrame(tab, fg_color="transparent")
+        f3b.pack(fill="x", padx=20, pady=(4, 0))
+        self.robust_lsb = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(f3b, text="🛡️ 抗检测", variable=self.robust_lsb, width=110,
+                        command=self._on_robust_toggle).pack(side="left")
+        ctk.CTkLabel(f3b, text="密钥:").pack(side="left", padx=(6, 4))
+        self.entry_lsb_key = ctk.CTkEntry(f3b, width=190, placeholder_text="可选，建议填上")
+        self.entry_lsb_key.pack(side="left")
+        ctk.CTkLabel(f3b, text="强度:").pack(side="left", padx=(8, 4))
+        self.robust_k = ctk.StringVar(value="k=3（均衡，推荐）")
+        self.k_menu = ctk.CTkOptionMenu(f3b, values=list(ROBUST_K_CHOICES), variable=self.robust_k,
+                                        width=185, state="disabled",
+                                        command=lambda _v: self._refresh_capacity())
+        self.k_menu.pack(side="left")
 
         self.lbl_lsb_cap = ctk.CTkLabel(tab, text="", text_color="#6cb6ff",
                                         font=ctk.CTkFont(size=12))
@@ -1069,7 +1295,11 @@ class StegoApp(ctk.CTk):
                                                   self.entry_lsb_secret.get(),
                                                   self.entry_lsb_cover.get(),
                                                   self._depth_of(self.depth_lsb),
-                                                  self.compare_auto.get())
+                                                  self.compare_auto.get(),
+                                                  bool(self.robust_lsb.get()),
+                                                  self.entry_lsb_key.get(),
+                                                  ROBUST_K_CHOICES.get(self.robust_k.get(),
+                                                                       ROBUST_DEFAULT_K))
                       ).pack(pady=8)
 
         self.compare_auto = ctk.BooleanVar(value=True)
@@ -1089,7 +1319,18 @@ class StegoApp(ctk.CTk):
         ctk.CTkButton(tab, text="🔓 执行提取", fg_color="#8B0000",
                       command=self._lsb_extract_click).pack(pady=8)
 
-    def _lsb_hide(self, secret_path, cover_path, depth=1, want_compare=True):
+    def _on_robust_toggle(self):
+        on = bool(self.robust_lsb.get())
+        self.depth_menu.configure(state="disabled" if on else "normal")
+        self.k_menu.configure(state="normal" if on else "disabled")
+        if on:
+            self.log("[i] 抗检测模式：LSB 匹配 + 矩阵编码 + 密钥置乱。"
+                     "改动量降到约 0.29 次/bit，值对不会被拉平，位置也打散了。")
+            self.log("    注意：提取时密钥必须一致；忘了密钥就解不回来。")
+        self._refresh_capacity()
+
+    def _lsb_hide(self, secret_path, cover_path, depth=1, want_compare=True,
+                  robust=False, key="", k=ROBUST_DEFAULT_K):
         if not secret_path or not cover_path:
             return self.log("[!] 先选好隐藏文件和载体图片")
         if not os.path.isfile(secret_path):
@@ -1098,15 +1339,24 @@ class StegoApp(ctk.CTk):
             return self.log("[❌] 载体图片不存在: %s" % cover_path)
 
         secret_data = read_bytes(secret_path)
-        payload = build_lsb_payload(secret_data, os.path.basename(secret_path))
         with Image.open(cover_path) as im:
             img = im.convert("RGB")
 
-        self.log("[*] 载体 %dx%d，%d 位/通道，最多能藏 %s；本次要藏 %s"
-                 % (img.size[0], img.size[1], depth,
-                    human_size(capacity_bytes(img, depth)), human_size(len(payload))))
-        new_img = embed_lsb(img, payload, depth)
-        out = unique_path(os.path.splitext(cover_path)[0] + "_secret.png")
+        if robust:
+            payload = build_robust_payload(secret_data, os.path.basename(secret_path), k)
+            self.log("[*] 抗检测模式 k=%d：载体 %dx%d，最多能藏 %s；本次要藏 %s"
+                     % (k, img.size[0], img.size[1],
+                        human_size(robust_capacity_bytes(img, k)), human_size(len(payload))))
+            new_img = embed_robust(img, payload, k, key)
+            out = unique_path(os.path.splitext(cover_path)[0] + "_robust.png")
+        else:
+            payload = build_lsb_payload(secret_data, os.path.basename(secret_path))
+            self.log("[*] 载体 %dx%d，%d 位/通道，最多能藏 %s；本次要藏 %s"
+                     % (img.size[0], img.size[1], depth,
+                        human_size(capacity_bytes(img, depth)), human_size(len(payload))))
+            new_img = embed_lsb(img, payload, depth)
+            out = unique_path(os.path.splitext(cover_path)[0] + "_secret.png")
+
         new_img.save(out, format="PNG")
         self.log("[🎉] 隐写成功: %s" % out)
         if want_compare:
@@ -1119,26 +1369,39 @@ class StegoApp(ctk.CTk):
         if not os.path.isfile(path):
             return self.log("[❌] 图片不存在: %s" % path)
 
-        info = peek_lsb(path)          # 只读头部，很快
+        key = self.entry_lsb_key.get()
+        info = peek_robust(path, key)      # 先按抗检测格式找（带密钥）
+        use_robust = info is not None
+        if not info:
+            info = peek_lsb(path)          # 再按老格式找
         default_name = (info or {}).get("name") or \
             os.path.splitext(os.path.basename(path))[0] + "_extracted"
         default_name = safe_name(default_name) or "extracted.bin"
         ext = os.path.splitext(default_name)[1]
-        self.log("[*] 读到原文件名：%s" % default_name if (info or {}).get("name")
-                 else "[i] 这个文件没存原名（旧版本做的？），已按图片名生成默认名")
+        if use_robust:
+            self.log("[i] 这张图是抗检测格式（k=%d）" % info.get("k", 3))
+        elif (info or {}).get("name"):
+            self.log("[*] 读到原文件名：%s" % default_name)
+        else:
+            self.log("[i] 没读到原名（旧版本做的，或不是本工具的图），按图片名生成默认名")
 
         out_path = self._ask_save("保存提取的文件", default_name, ext)
         if not out_path:
             return
         out_path = self._ensure_ext(out_path, ext)
-        self._spawn(self._lsb_extract, path, out_path)
+        self._spawn(self._lsb_extract, path, out_path, use_robust, key)
 
-    def _lsb_extract(self, img_path, out_path):
+    def _lsb_extract(self, img_path, out_path, use_robust=False, key=""):
         with Image.open(img_path) as im:
             img = im.convert("RGB")
-        info = extract_lsb(img)
+        if use_robust:
+            info = extract_robust(img, key)
+        else:
+            info = extract_lsb(img)
         if info is None:
             self.log("[❌] 未找到隐藏数据。")
+            if self.entry_lsb_key.get().strip():
+                self.log("[i] 如果这张图是用抗检测模式做的，检查一下密钥对不对。")
             return
         data = info["data"]
         if not data:
@@ -1146,8 +1409,12 @@ class StegoApp(ctk.CTk):
             return
         out_path = unique_path(out_path)
         write_bytes(out_path, data)
-        self.log("[🎉] 提取成功（%s 格式，%d 位/通道，%s）: %s"
-                 % (info["version"], info.get("depth", 1), human_size(len(data)), out_path))
+        if info.get("version") == "v4":
+            self.log("[🎉] 提取成功（抗检测 v4，k=%d，%s）: %s"
+                     % (info.get("k", 3), human_size(len(data)), out_path))
+        else:
+            self.log("[🎉] 提取成功（%s 格式，%d 位/通道，%s）: %s"
+                     % (info["version"], info.get("depth", 1), human_size(len(data)), out_path))
 
     # ================= Tab 2: 多面体 (拼接) =================
     def _build_tab_polyglot(self):
@@ -1808,6 +2075,16 @@ class StegoApp(ctk.CTk):
             if info.get("encrypted"):
                 self.log("    而且带加密标记（AES 套娃），没有密码解不开内容。")
             return
+
+        rinfo = extract_robust(img, "", header_only=True)
+        if rinfo:
+            self.log("[⚠️] 确定：这张图里有本工具【抗检测】格式（STG6）的数据"
+                     "（k=%d，原名：%s，%s）"
+                     % (rinfo.get("k", 3), rinfo.get("name") or "未记录",
+                        human_size(rinfo.get("length", 0))))
+            self.log("    它是用「匹配 + 矩阵编码 + 置乱」写的，像素统计上看不出异常。")
+            return
+        self.log("[i] 如果目标用了抗检测模式**并设了密钥**，头部也解不开，这里只能给出统计判断。")
 
         suspicious = False
         if top and bottom and top > 0 and (bottom / top) >= 5 and top < 200:
