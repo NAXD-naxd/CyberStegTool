@@ -9,6 +9,7 @@ import os
 import shutil
 import struct
 import sys
+import zlib
 import tempfile
 import wave
 
@@ -296,6 +297,74 @@ try:
     legacy = (S.AES_MAGIC + (50_000).to_bytes(4, "little") + salt
               + S.Fernet(S.derive_key("pw123456", salt, 50_000)).encrypt(b"legacy ok"))
     check("旧 STG3 仍可解", S.aes_unpack("pw123456", legacy) == b"legacy ok")
+
+    print("== 12. STG7 安全加固 ==")
+
+    # zlib 炸弹防护
+    bomb = zlib.compress(b"\x00" * (2 * 1024 * 1024))
+    try:
+        S._zlib_decompress_checked(bomb, 1024)
+        check("zlib 解压超限被拒", False)
+    except ValueError as e:
+        check("zlib 解压超限被拒", "bomb" in str(e) or "超过" in str(e), str(e))
+    check("正常 zlib 解压结果正确",
+          S._zlib_decompress_checked(bomb, 2 * 1024 * 1024) == b"\x00" * (2 * 1024 * 1024))
+
+    # KDF 参数上限：伪造一个 N=2^30 的 scrypt 头
+    forged = bytearray(blob)
+    struct.pack_into("<I", forged, 24, 30)
+    try:
+        S.stg7_unpack("correct horse", bytes(forged))
+        check("伪造 scrypt N=2^30 被拒", False)
+    except ValueError as e:
+        check("伪造 scrypt N=2^30 被拒", "scrypt" in str(e), str(e))
+
+    forged_r = bytearray(blob)
+    struct.pack_into("<I", forged_r, 28, 1024)
+    try:
+        S.stg7_unpack("correct horse", bytes(forged_r))
+        check("伪造 scrypt r=1024 被拒", False)
+    except ValueError as e:
+        check("伪造 scrypt r=1024 被拒", "scrypt" in str(e), str(e))
+
+    forged_pb = bytearray(pb)
+    struct.pack_into("<I", forged_pb, 24, 50_000_000)
+    try:
+        S.stg7_unpack("pw", bytes(forged_pb))
+        check("伪造 PBKDF2 5千万次被拒", False)
+    except ValueError as e:
+        check("伪造 PBKDF2 5千万次被拒", "迭代" in str(e), str(e))
+
+    # 长度 / 块数一致性
+    try:
+        S.stg7_unpack("correct horse", blob + b"\x00")
+        check("尾部多余数据被拒", False)
+    except ValueError:
+        check("尾部多余数据被拒", True)
+    try:
+        S.stg7_unpack("pw", big_blob[:-16])
+        check("少一个块被拒", False)
+    except ValueError:
+        check("少一个块被拒", True)
+
+    # nonce / salt 随机性
+    n1 = S.stg7_pack("pw", b"same data")
+    n2 = S.stg7_pack("pw", b"same data")
+    check("同样内容两次加密结果不同", n1 != n2)
+    check("nonce 前缀每次随机", n1[36:44] != n2[36:44])
+    check("salt 每次随机", n1[8:24] != n2[8:24])
+
+    # 错误提示统一
+    try:
+        S.stg7_unpack("wrong", blob)
+        check("错误提示统一", False)
+    except _InvalidToken as e:
+        check("错误提示统一为「密码错误或数据损坏」", "密码错误或数据损坏" in str(e), str(e))
+    try:
+        S.stg7_unpack("correct horse", bytes(tampered))
+        check("篡改提示统一", False)
+    except _InvalidToken as e:
+        check("篡改提示同样是「密码错误或数据损坏」", "密码错误或数据损坏" in str(e), str(e))
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

@@ -1,4 +1,4 @@
-"""隐写术工具 v4.3
+"""隐写术工具 v4.3.1
 
 7 个功能页保留，这一版主要解决三件事：
 
@@ -27,6 +27,7 @@ import struct
 import wave
 import zlib
 import hashlib
+import hmac
 import threading
 import customtkinter as ctk
 from tkinter import filedialog
@@ -116,6 +117,23 @@ def read_bytes(path):
 def write_bytes(path, data):
     with open(path, "wb") as f:
         f.write(data)
+
+
+def atomic_write_bytes(path, data):
+    """先写 <path>.part 并刷盘，再原子改名；任何失败都清理临时文件，不留半截输出"""
+    part = path + ".part"
+    try:
+        with open(part, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
 
 
 def safe_name(name):
@@ -477,7 +495,14 @@ STG7_HEADER = struct.Struct("<4sBBBB16sIII8sIQQ32s")
 SCRYPT_N_LOG_DEFAULT = 15      # N = 32768，约 32 MB 内存、0.2 秒
 SCRYPT_R_DEFAULT = 8
 SCRYPT_P_DEFAULT = 1
-SCRYPT_MAXMEM = 256 * 1024 * 1024
+SCRYPT_MAXMEM = 256 * 1024 * 1024        # 实际分配时的 scrypt 内存上限
+SCRYPT_MAX_N_LOG = 20                     # 头部里 N 的指数上限（N ≤ 2^20）
+SCRYPT_MAX_R = 32
+SCRYPT_MAX_P = 8
+_SCRYPT_MAX_ALLOWED_BYTES = 1 << 30       # 128*N*r 的上限（1 GiB）
+PBKDF2_MAX_ITERS = 10_000_000
+STG7_MAX_PLAIN = MAX_LSB_BYTES            # 头部声明的明文/压缩长度上限
+STG7_MAX_CHUNKS = 1 << 17                 # 分块数量上限
 
 
 def _bytes_key_pbkdf2(password, salt, iterations):
@@ -487,11 +512,34 @@ def _bytes_key_pbkdf2(password, salt, iterations):
 
 
 def _bytes_key_scrypt(password, salt, n_log, r, p):
-    n = 1 << int(n_log)
-    if n < 1024 or n > 1 << 22:
-        raise ValueError("scrypt N 参数异常")
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n,
-                          r=int(r), p=int(p), maxmem=SCRYPT_MAXMEM, dklen=32)
+    n_log, r, p = int(n_log), int(r), int(p)
+    if not (1 <= n_log <= SCRYPT_MAX_N_LOG):
+        raise ValueError("scrypt N 参数超出允许范围")
+    if not (1 <= r <= SCRYPT_MAX_R) or not (1 <= p <= SCRYPT_MAX_P):
+        raise ValueError("scrypt r/p 参数超出允许范围")
+    if 128 * (1 << n_log) * r > _SCRYPT_MAX_ALLOWED_BYTES:
+        raise ValueError("scrypt 内存参数超出上限")
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=1 << n_log,
+                          r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=32)
+
+
+def _zlib_decompress_checked(comp, expected_len):
+    """带输出上限的解压：最大只允许解出 expected_len 字节，防 zlib 炸弹"""
+    if expected_len < 0 or expected_len > STG7_MAX_PLAIN:
+        raise ValueError("头部声明的明文长度异常")
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(comp, expected_len + 1)
+        if d.unconsumed_tail or len(out) > expected_len:
+            raise ValueError("压缩数据异常：解压后超过头部声明的长度（疑似 zlib bomb）")
+        out += d.flush()
+    except zlib.error as e:
+        raise ValueError("zlib 解压失败：%s" % e)
+    if len(out) > expected_len:
+        raise ValueError("压缩数据异常：解压后超过头部声明的长度（疑似 zlib bomb）")
+    if not d.eof:
+        raise ValueError("压缩数据不完整（缺少 zlib 流结束标记）")
+    return out
 
 
 def stg7_info(blob):
@@ -531,6 +579,10 @@ def stg7_pack(password, data, kdf="scrypt", compress=True,
             pass
     comp_len = len(body)
     digest = hashlib.sha256(data).digest()
+    # nonce 约束（GCM 的命门）：
+    #   · 8 字节前缀每次加密都用 os.urandom 重新生成，绝不从密码/文件哈希派生、绝不复用
+    #   · 同一文件内每块 nonce = 前缀(8) + 块序号(4)，块序号从 0 递增，同密钥下不会重复
+    #   · 每个文件的 salt 也随机，密钥本身就不同
     salt = os.urandom(16)
     prefix = os.urandom(8)
 
@@ -556,7 +608,7 @@ def stg7_pack(password, data, kdf="scrypt", compress=True,
 
 
 def stg7_unpack(password, blob):
-    """解密 STG7；密码错/被篡改抛 InvalidToken，结构异常抛 ValueError"""
+    """解密 STG7；密码错/被篡改抛同一类 InvalidToken（不区分原因），结构异常抛 ValueError"""
     if len(blob) < STG7_HEADER.size:
         raise ValueError("加密数据太短")
     header = blob[:STG7_HEADER.size]
@@ -570,22 +622,32 @@ def stg7_unpack(password, blob):
         raise ValueError("不支持的加密算法 ID")
     if chunk_size < 1024 or chunk_size > 1 << 24:
         raise ValueError("分块大小异常，文件可能损坏")
-    if comp_len > 1 << 40 or plain_len > 1 << 42:
-        raise ValueError("长度字段异常，文件可能损坏")
+    if comp_len > STG7_MAX_PLAIN or plain_len > STG7_MAX_PLAIN:
+        raise ValueError("长度字段超过允许上限，拒绝解密")
 
+    # KDF 参数来自头部，必须设上限：伪造一个 N=2^30 的头能把内存吃干
     if kdf_id == KDF_SCRYPT:
+        if not (1 <= p1 <= SCRYPT_MAX_N_LOG and 1 <= p2 <= SCRYPT_MAX_R
+                and 1 <= p3 <= SCRYPT_MAX_P):
+            raise ValueError("scrypt 参数超出允许范围，拒绝解密")
+        if 128 * (1 << p1) * p2 > _SCRYPT_MAX_ALLOWED_BYTES:
+            raise ValueError("scrypt 内存参数超出上限，拒绝解密")
         key = _bytes_key_scrypt(password, salt, p1, p2, p3)
     elif kdf_id == KDF_PBKDF2:
-        if not (1 <= p1 <= 10_000_000):
+        if not (1 <= p1 <= PBKDF2_MAX_ITERS):
             raise ValueError("迭代次数字段异常，文件可能损坏")
         key = _bytes_key_pbkdf2(password, salt, p1)
     else:
         raise ValueError("不支持的密钥派生算法 ID")
 
+    # 块数由头部算出，必须和实际长度严格对上（不能多也不能少）
     count = max(1, (comp_len + chunk_size - 1) // chunk_size)
+    if count > STG7_MAX_CHUNKS:
+        raise ValueError("分块数量异常，拒绝解密")
     need = STG7_HEADER.size + comp_len + 16 * count
-    if len(blob) < need:
-        raise ValueError("数据不完整：需要 %d 字节，只有 %d" % (need, len(blob)))
+    if len(blob) != need:
+        raise ValueError("数据长度和头部记录不一致（截断或多余数据）")
+
     cipher = AESGCM(key)
     out = bytearray()
     pos = STG7_HEADER.size
@@ -598,16 +660,20 @@ def stg7_unpack(password, blob):
         try:
             out += cipher.decrypt(nonce, ct, aad)
         except InvalidTag:
-            raise InvalidToken("密码错误或数据被篡改")
+            # 密码错 / 被改过 都是这个异常，统一报法；块号只放进异常内容便于排查
+            raise InvalidToken("第 %d 块校验失败：密码错误或数据损坏" % idx)
+    if pos != len(blob):
+        raise ValueError("块数和解密后的长度不一致")
     if len(out) != comp_len:
         raise ValueError("解出的长度和头部记录不一致")
-    try:
-        data = zlib.decompress(bytes(out)) if (flags & STG7_FLAG_ZLIB) else bytes(out)
-    except zlib.error as e:
-        raise ValueError("zlib 解压失败：%s" % e)
-    if len(data) != plain_len:
-        raise ValueError("明文长度和头部记录不一致")
-    if hashlib.sha256(data).digest() != digest:
+
+    if flags & STG7_FLAG_ZLIB:
+        data = _zlib_decompress_checked(bytes(out), plain_len)
+    else:
+        if len(out) != plain_len:
+            raise ValueError("明文长度和头部记录不一致")
+        data = bytes(out)
+    if not hmac.compare_digest(hashlib.sha256(data).digest(), digest):
         raise ValueError("完整性校验失败：数据被改动")
     return data
 
@@ -1198,7 +1264,7 @@ class CompareWindow(ctk.CTkToplevel):
 class StegoApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("隐写术工具 v4.3")
+        self.title("隐写术工具 v4.3.1")
         self.geometry("860x760")
         self.resizable(False, False)
 
@@ -1751,14 +1817,19 @@ class StegoApp(ctk.CTk):
             return self.log("[❌] 未找到隐藏数据。")
         try:
             decrypted = aes_unpack(pwd, info["data"])
-        except InvalidToken:
-            return self.log("[❌] 密码错误，解密失败！")
+        except InvalidToken as e:
+            # 密码错 / 密文被篡改 都走这里，统一提示；块号只在括号里，方便排查
+            detail = str(e) or "校验失败"
+            return self.log("[❌] 密码错误或数据损坏，解密失败（%s）" % detail)
         except ValueError as e:
             return self.log("[❌] 数据损坏：%s" % e)
         if not decrypted:
             return self.log("[❌] 解密出来是空文件。")
         out_path = unique_path(out_path)
-        write_bytes(out_path, decrypted)
+        try:
+            atomic_write_bytes(out_path, decrypted)
+        except OSError as e:
+            return self.log("[❌] 写文件失败：%s" % e)
         head = info.get("data", b"")[:4]
         fmt = "STG7" if head == STG7_MAGIC else ("STG3" if head == AES_MAGIC else "v1/Fernet")
         self.log("[🎉] 解密提取成功（%s 格式，%s）: %s"
