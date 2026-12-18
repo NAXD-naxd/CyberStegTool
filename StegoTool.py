@@ -1,4 +1,4 @@
-"""隐写术工具 v4.2
+"""隐写术工具 v4.3
 
 7 个功能页保留，这一版主要解决三件事：
 
@@ -32,6 +32,8 @@ import customtkinter as ctk
 from tkinter import filedialog
 from PIL import Image, ImageChops, ImageStat
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 import base64
@@ -460,6 +462,157 @@ def peek_robust(path, key=""):
         return None
 
 
+# ================= AES（STG7：scrypt/PBKDF2 + AES-256-GCM 分块 + 可选 zlib） =================
+# 老格式（STG3 → Fernet）仍然能解，新加密一律走 STG7。
+STG7_MAGIC = b"STG7"
+STG7_VERSION = 1
+STG7_FLAG_ZLIB = 0x01
+KDF_PBKDF2 = 1
+KDF_SCRYPT = 2
+CIPHER_AESGCM = 1
+STG7_CHUNK = 64 * 1024
+STG7_HEADER = struct.Struct("<4sBBBB16sIII8sIQQ32s")
+# 字段：magic, ver, flags, kdf, cipher, salt(16), p1, p2, p3, nonce_prefix(8),
+#       chunk_size, plain_len, comp_len, sha256(32)
+SCRYPT_N_LOG_DEFAULT = 15      # N = 32768，约 32 MB 内存、0.2 秒
+SCRYPT_R_DEFAULT = 8
+SCRYPT_P_DEFAULT = 1
+SCRYPT_MAXMEM = 256 * 1024 * 1024
+
+
+def _bytes_key_pbkdf2(password, salt, iterations):
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt,
+                     iterations=int(iterations))
+    return kdf.derive(password.encode("utf-8"))
+
+
+def _bytes_key_scrypt(password, salt, n_log, r, p):
+    n = 1 << int(n_log)
+    if n < 1024 or n > 1 << 22:
+        raise ValueError("scrypt N 参数异常")
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n,
+                          r=int(r), p=int(p), maxmem=SCRYPT_MAXMEM, dklen=32)
+
+
+def stg7_info(blob):
+    """只解 STG7 头部；不是 STG7 返回 None"""
+    if len(blob) < STG7_HEADER.size or blob[:4] != STG7_MAGIC:
+        return None
+    (magic, ver, flags, kdf, cipher, salt, p1, p2, p3, prefix,
+     chunk_size, plain_len, comp_len, digest) = STG7_HEADER.unpack_from(blob)
+    return {"version": ver, "flags": flags, "kdf": kdf, "cipher": cipher,
+            "compressed": bool(flags & STG7_FLAG_ZLIB),
+            "chunk_size": chunk_size, "plain_len": plain_len, "comp_len": comp_len}
+
+
+def stg7_pack(password, data, kdf="scrypt", compress=True,
+              iterations=KDF_ITERS, n_log=SCRYPT_N_LOG_DEFAULT,
+              r=SCRYPT_R_DEFAULT, p=SCRYPT_P_DEFAULT, chunk_size=STG7_CHUNK):
+    """加密：可选 zlib 预压缩 → 分块 AES-256-GCM → STG7 容器。
+
+    每个分块用 nonce_prefix(8) + 块序号(4) 作为 nonce，AAD 绑定整个头部和块序号，
+    所以改任何头部字段/块顺序/密文都会被 GCM 校验拦下。
+    """
+    if not password:
+        raise ValueError("密码不能为空")
+    if chunk_size < 1024 or chunk_size > 1 << 24:
+        raise ValueError("分块大小异常")
+
+    plain_len = len(data)
+    flags = 0
+    body = data
+    if compress and data:
+        try:
+            packed = zlib.compress(data, 6)
+            if len(packed) < len(data):
+                body = packed
+                flags |= STG7_FLAG_ZLIB
+        except Exception:
+            pass
+    comp_len = len(body)
+    digest = hashlib.sha256(data).digest()
+    salt = os.urandom(16)
+    prefix = os.urandom(8)
+
+    if kdf == "pbkdf2":
+        kdf_id, p1, p2, p3 = KDF_PBKDF2, int(iterations), 0, 0
+        key = _bytes_key_pbkdf2(password, salt, iterations)
+    else:
+        kdf_id, p1, p2, p3 = KDF_SCRYPT, int(n_log), int(r), int(p)
+        key = _bytes_key_scrypt(password, salt, n_log, r, p)
+
+    header = STG7_HEADER.pack(STG7_MAGIC, STG7_VERSION, flags, kdf_id, CIPHER_AESGCM,
+                              salt, p1, p2, p3, prefix, chunk_size,
+                              plain_len, comp_len, digest)
+    cipher = AESGCM(key)
+    out = bytearray(header)
+    count = max(1, (comp_len + chunk_size - 1) // chunk_size)
+    for idx in range(count):
+        chunk = body[idx * chunk_size:(idx + 1) * chunk_size]
+        nonce = prefix + struct.pack("<I", idx)
+        aad = header + struct.pack("<I", idx)
+        out += cipher.encrypt(nonce, chunk, aad)
+    return bytes(out)
+
+
+def stg7_unpack(password, blob):
+    """解密 STG7；密码错/被篡改抛 InvalidToken，结构异常抛 ValueError"""
+    if len(blob) < STG7_HEADER.size:
+        raise ValueError("加密数据太短")
+    header = blob[:STG7_HEADER.size]
+    (magic, ver, flags, kdf_id, cipher_id, salt, p1, p2, p3, prefix,
+     chunk_size, plain_len, comp_len, digest) = STG7_HEADER.unpack(header)
+    if magic != STG7_MAGIC:
+        raise ValueError("不是 STG7 容器")
+    if ver != STG7_VERSION:
+        raise ValueError("不支持的 STG7 版本（v%d）" % ver)
+    if cipher_id != CIPHER_AESGCM:
+        raise ValueError("不支持的加密算法 ID")
+    if chunk_size < 1024 or chunk_size > 1 << 24:
+        raise ValueError("分块大小异常，文件可能损坏")
+    if comp_len > 1 << 40 or plain_len > 1 << 42:
+        raise ValueError("长度字段异常，文件可能损坏")
+
+    if kdf_id == KDF_SCRYPT:
+        key = _bytes_key_scrypt(password, salt, p1, p2, p3)
+    elif kdf_id == KDF_PBKDF2:
+        if not (1 <= p1 <= 10_000_000):
+            raise ValueError("迭代次数字段异常，文件可能损坏")
+        key = _bytes_key_pbkdf2(password, salt, p1)
+    else:
+        raise ValueError("不支持的密钥派生算法 ID")
+
+    count = max(1, (comp_len + chunk_size - 1) // chunk_size)
+    need = STG7_HEADER.size + comp_len + 16 * count
+    if len(blob) < need:
+        raise ValueError("数据不完整：需要 %d 字节，只有 %d" % (need, len(blob)))
+    cipher = AESGCM(key)
+    out = bytearray()
+    pos = STG7_HEADER.size
+    for idx in range(count):
+        clen = min(chunk_size, comp_len - idx * chunk_size) if comp_len else 0
+        ct = blob[pos:pos + clen + 16]
+        pos += clen + 16
+        nonce = prefix + struct.pack("<I", idx)
+        aad = header + struct.pack("<I", idx)
+        try:
+            out += cipher.decrypt(nonce, ct, aad)
+        except InvalidTag:
+            raise InvalidToken("密码错误或数据被篡改")
+    if len(out) != comp_len:
+        raise ValueError("解出的长度和头部记录不一致")
+    try:
+        data = zlib.decompress(bytes(out)) if (flags & STG7_FLAG_ZLIB) else bytes(out)
+    except zlib.error as e:
+        raise ValueError("zlib 解压失败：%s" % e)
+    if len(data) != plain_len:
+        raise ValueError("明文长度和头部记录不一致")
+    if hashlib.sha256(data).digest() != digest:
+        raise ValueError("完整性校验失败：数据被改动")
+    return data
+
+
+# ---------- 老格式（STG3 / v1）的 Fernet 实现，保留兼容 ----------
 # ================= AES =================
 def derive_key(password, salt, iterations=KDF_ITERS):
     kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt,
@@ -468,13 +621,14 @@ def derive_key(password, salt, iterations=KDF_ITERS):
 
 
 def aes_pack(password, data, iterations=KDF_ITERS):
-    salt = os.urandom(16)
-    token = Fernet(derive_key(password, salt, iterations)).encrypt(data)
-    return AES_MAGIC + iterations.to_bytes(4, "little") + salt + token
+    """向后兼容的入口：新加密写 STG7（scrypt + AES-256-GCM + zlib）"""
+    return stg7_pack(password, data)
 
 
 def aes_unpack(password, blob):
-    """解开 v2（STG3 头）或 v1（盐+令牌，10 万次）；密码错抛 InvalidToken"""
+    """STG7 → 新格式；STG3 / v1 → 老 Fernet。密码错或篡改抛 InvalidToken"""
+    if blob[:4] == STG7_MAGIC:
+        return stg7_unpack(password, blob)
     if blob[:4] == AES_MAGIC and len(blob) > 24:
         iterations = int.from_bytes(blob[4:8], "little")
         if not (1 <= iterations <= 10_000_000):
@@ -487,8 +641,9 @@ def aes_unpack(password, blob):
 
 
 def aes_overhead(size):
-    """加密 + base64 之后大概会膨胀多少（Fernet 令牌 ≈ 原文 ×1.4 + 固定头）"""
-    return int(size * 1.4) + 200
+    """STG7 的固定开销（头 96 + 每块 16 字节 tag + 余量）；压缩只会更小"""
+    chunks = max(1, (int(size) + STG7_CHUNK - 1) // STG7_CHUNK)
+    return STG7_HEADER.size + 16 * chunks + 64
 
 
 # ================= 噪点图 =================
@@ -1043,7 +1198,7 @@ class CompareWindow(ctk.CTkToplevel):
 class StegoApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("隐写术工具 v4.2")
+        self.title("隐写术工具 v4.3")
         self.geometry("860x760")
         self.resizable(False, False)
 
@@ -1080,10 +1235,9 @@ class StegoApp(ctk.CTk):
 
         self.after(80, self._drain)
         self.log("系统就绪。欢迎使用隐写术工具，请选择上方标签页进行操作...\n")
-        self.log("v4.2：图片 LSB 新增「抗检测模式」——LSB 匹配 + 矩阵编码 + 密钥置乱，"
-                 "改动量降到约 0.29 次/bit，值对不被拉平、位置也被打散。\n")
-        self.log("      其余：音频 WAV 采样位 / MP3 ID3 私有帧、视频尾部 STGE、"
-                 "图片 LSB 1/2/3 位每通道（老格式全部兼容）。\n")
+        self.log("v4.3：AES 页升级为 STG7 —— scrypt / PBKDF2 动态密钥派生 + "
+                 "AES-256-GCM 认证加密（64KB 分块）+ 可选 zlib 预压缩 + SHA-256 完整性校验。\n")
+        self.log("      旧 STG3 / v1 加密图仍可解密；其余功能（抗检测 LSB、音频、视频、探测器）不变。\n")
         self._refresh_capacity()
 
     # ---------- 日志 ----------
@@ -1463,7 +1617,7 @@ class StegoApp(ctk.CTk):
     # ================= Tab 3: AES 加密隐写 (套娃) =================
     def _build_tab_aes(self):
         tab = self.tabview.tab("AES 加密隐写")
-        ctk.CTkLabel(tab, text="先用 AES-256 把文件加密成乱码，再藏进图片。神仙难救。",
+        ctk.CTkLabel(tab, text="scrypt/PBKDF2 派生密钥 → zlib 预压缩 → AES-256-GCM 分块加密 → 藏进图片。",
                      text_color="gray").pack(pady=(5, 8))
 
         ctk.CTkLabel(tab, text="设置密码:").pack(anchor="w", padx=20)
@@ -1495,6 +1649,15 @@ class StegoApp(ctk.CTk):
                           width=300, command=lambda _v: self._refresh_capacity()
                           ).pack(side="left", padx=(6, 0))
 
+        f2c = ctk.CTkFrame(tab, fg_color="transparent")
+        f2c.pack(fill="x", padx=20, pady=(4, 0))
+        ctk.CTkLabel(f2c, text="密钥派生:").pack(side="left")
+        self.aes_kdf = ctk.StringVar(value="scrypt（推荐，吃内存抗 GPU）")
+        ctk.CTkOptionMenu(f2c, values=["scrypt（推荐，吃内存抗 GPU）", "PBKDF2-SHA256 60万次"],
+                          variable=self.aes_kdf, width=250).pack(side="left", padx=(6, 12))
+        self.aes_compress = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(f2c, text="zlib 预压缩", variable=self.aes_compress).pack(side="left")
+
         self.lbl_aes_cap = ctk.CTkLabel(tab, text="", text_color="#6cb6ff",
                                         font=ctk.CTkFont(size=12))
         self.lbl_aes_cap.pack(anchor="w", padx=20, pady=(4, 0))
@@ -1505,7 +1668,9 @@ class StegoApp(ctk.CTk):
                                                   self.entry_aes_secret.get(),
                                                   self.entry_aes_cover.get(),
                                                   self._depth_of(self.depth_aes),
-                                                  self.compare_auto.get())
+                                                  self.compare_auto.get(),
+                                                  self.aes_kdf.get(),
+                                                  bool(self.aes_compress.get()))
                       ).pack(pady=8)
 
         f3 = ctk.CTkFrame(tab, fg_color="transparent")
@@ -1520,7 +1685,8 @@ class StegoApp(ctk.CTk):
         ctk.CTkButton(tab, text="🔓 提取并解密", fg_color="#8B0000",
                       command=self._aes_extract_click).pack(pady=5)
 
-    def _aes_hide(self, pwd, secret_path, cover_path, depth=1, want_compare=True):
+    def _aes_hide(self, pwd, secret_path, cover_path, depth=1, want_compare=True,
+                  kdf_choice="scrypt（推荐，吃内存抗 GPU）", compress=True):
         if not pwd or not secret_path or not cover_path:
             return self.log("[!] 密码、隐藏文件、载体图片都要填")
         if not os.path.isfile(secret_path):
@@ -1532,8 +1698,16 @@ class StegoApp(ctk.CTk):
 
         data = read_bytes(secret_path)
         name = os.path.basename(secret_path)
-        self.log("[*] 正在加密（PBKDF2 %d 次，约 0.5 秒）..." % KDF_ITERS)
-        blob = aes_pack(pwd, data)
+        kdf = "pbkdf2" if "pbkdf2" in (kdf_choice or "").lower() else "scrypt"
+        self.log("[*] 正在加密（%s + AES-256-GCM 分块%s）..."
+                 % (kdf.upper(), " + zlib 预压缩" if compress else ""))
+        blob = stg7_pack(pwd, data, kdf=kdf, compress=compress)
+        info7 = stg7_info(blob)
+        self.log("[i] STG7 容器：%s / %d 块 / 明文 %s → 密文 %s%s"
+                 % ("scrypt" if info7["kdf"] == KDF_SCRYPT else "PBKDF2",
+                    max(1, (info7["comp_len"] + info7["chunk_size"] - 1) // info7["chunk_size"]),
+                    human_size(info7["plain_len"]), human_size(len(blob)),
+                    "（已压缩）" if info7["compressed"] else ""))
         payload = build_lsb_payload(blob, name, encrypted=True)
         with Image.open(cover_path) as im:
             img = im.convert("RGB")
@@ -1585,8 +1759,10 @@ class StegoApp(ctk.CTk):
             return self.log("[❌] 解密出来是空文件。")
         out_path = unique_path(out_path)
         write_bytes(out_path, decrypted)
+        head = info.get("data", b"")[:4]
+        fmt = "STG7" if head == STG7_MAGIC else ("STG3" if head == AES_MAGIC else "v1/Fernet")
         self.log("[🎉] 解密提取成功（%s 格式，%s）: %s"
-                 % (info["version"], human_size(len(decrypted)), out_path))
+                 % (fmt, human_size(len(decrypted)), out_path))
 
     # ================= Tab 4: 零宽文本 =================
     def _build_tab_text(self):

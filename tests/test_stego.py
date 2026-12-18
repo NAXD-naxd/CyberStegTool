@@ -104,7 +104,7 @@ try:
         check("错误密码应失败", False)
     except Exception:
         check("错误密码应失败", True)
-    check("密文带 STG3 头", blob[:4] == b"STG3")
+    check("密文带 STG7 头", blob[:4] == b"STG7")
     check("开销预估合理", S.aes_overhead(len(secret2)) >= len(blob) - len(secret2))
 
     print("== 4. 噪点图 ==")
@@ -244,6 +244,59 @@ try:
         info_k = S.extract_robust(img_k, "kk")
         check("k=%d 往返一致" % k, info_k is not None and info_k["data"] == rsecret)
         check("k=%d 能自动识别" % k, info_k and info_k.get("k") == k, info_k and info_k.get("k"))
+    print("== 11. STG7 加密（scrypt/PBKDF2 + AES-GCM 分块 + zlib）==")
+    from cryptography.fernet import InvalidToken as _InvalidToken
+
+    sample = b"ABCD" * 5000
+    blob = S.stg7_pack("correct horse", sample, kdf="scrypt", compress=True)
+    info7 = S.stg7_info(blob)
+    check("STG7 头部可解析", info7 is not None and info7["version"] == 1, info7)
+    check("zlib 压缩生效", info7["compressed"] and len(blob) < len(sample),
+          (info7["compressed"], len(blob)))
+    check("scrypt 往返一致", S.stg7_unpack("correct horse", blob) == sample)
+    try:
+        S.stg7_unpack("wrong", blob)
+        check("错误密码被拒", False)
+    except _InvalidToken:
+        check("错误密码被拒", True)
+    except Exception as e:
+        check("错误密码被拒", False, type(e).__name__)
+
+    tampered = bytearray(blob)
+    tampered[-5] ^= 0x01
+    try:
+        S.stg7_unpack("correct horse", bytes(tampered))
+        check("篡改密文被拒", False)
+    except _InvalidToken:
+        check("篡改密文被拒", True)
+    except Exception as e:
+        check("篡改密文被拒", False, type(e).__name__)
+
+    big = os.urandom(200 * 1024)
+    big_blob = S.stg7_pack("pw", big, kdf="scrypt", compress=True)
+    info_big = S.stg7_info(big_blob)
+    chunks = (info_big["comp_len"] + info_big["chunk_size"] - 1) // info_big["chunk_size"]
+    check("大文件分成多块", chunks >= 4, chunks)
+    check("大文件往返一致", S.stg7_unpack("pw", big_blob) == big)
+
+    pb = S.stg7_pack("pw", sample, kdf="pbkdf2", compress=False, iterations=50_000)
+    check("PBKDF2 往返一致", S.stg7_unpack("pw", pb) == sample)
+    check("aes_pack 默认写 STG7", S.aes_pack("pw", b"x" * 100)[:4] == b"STG7")
+    check("空明文也能往返", S.stg7_unpack("pw", S.stg7_pack("pw", b"")) == b"")
+
+    try:
+        S.stg7_unpack("correct horse", blob[:-20])
+        check("截断被拒", False)
+    except ValueError:
+        check("截断被拒", True)
+    except Exception as e:
+        check("截断被拒", False, type(e).__name__)
+
+    salt = os.urandom(16)
+    legacy = (S.AES_MAGIC + (50_000).to_bytes(4, "little") + salt
+              + S.Fernet(S.derive_key("pw123456", salt, 50_000)).encrypt(b"legacy ok"))
+    check("旧 STG3 仍可解", S.aes_unpack("pw123456", legacy) == b"legacy ok")
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
